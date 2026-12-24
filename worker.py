@@ -1,0 +1,391 @@
+import os
+import time
+import json
+import sqlite3
+import re
+
+from pathlib import Path
+
+import requests
+import pandas as pd
+
+from core import PROFILES, prepare, signals, warmup_bars
+
+# ---------------------------------------------------------------------------
+# Настройки из переменных Railway.
+# TFS — список таймфреймов через запятую: 15m,30m,1h,4h.
+# Если старая переменная TF задана одна, поддерживаем её как fallback.
+# ---------------------------------------------------------------------------
+_raw_tfs = os.getenv("TFS") or os.getenv("TF") or "15m,30m,1h,4h"
+TFS = list(dict.fromkeys(x.strip().lower() for x in _raw_tfs.split(",") if x.strip()))
+TF_MIN = {"15m": 15, "30m": 30, "1h": 60, "4h": 240}
+assert TFS and all(t in TF_MIN for t in TFS), "TFS must be from: 15m,30m,1h,4h"
+STEP_MS = {t: TF_MIN[t] * 60_000 for t in TF_MIN}
+
+BYBIT = "https://api.bybit.com"
+CG = "https://api.coingecko.com/api/v3/coins/markets"
+MAJORS = ("BTCUSDT", "ETHUSDT")
+STABLES = {
+    "USDT", "USDC", "USDE", "DAI", "FDUSD", "TUSD", "USDS", "BUSD",
+    "PYUSD", "USDD", "USDP", "GUSD", "FRAX", "LUSD", "USTC", "USD1",
+    "USDT0", "EURC", "EURT",
+}
+
+_last_request = 0.0
+
+
+def _get(url, params, timeout=20):
+    """Один HTTP-запрос с общим ограничением ~7.5 запросов в секунду."""
+    global _last_request
+    wait = 0.13 - (time.time() - _last_request)
+    if wait > 0:
+        time.sleep(wait)
+    _last_request = time.time()
+    return requests.get(url, params=params, timeout=timeout)
+
+
+def _bybit_symbols():
+    """Линейные USDT-контракты Bybit, которые сейчас торгуются."""
+    out = []
+    cursor = None
+    while True:
+        p = {"category": "linear", "limit": 1000}
+        if cursor:
+            p["cursor"] = cursor
+        r = _get(BYBIT + "/v5/market/instruments-info", p)
+        r.raise_for_status()
+        j = r.json()
+        if j.get("retCode") != 0:
+            raise RuntimeError("Bybit instruments: " + str(j.get("retMsg")))
+        data = j.get("result", {})
+        for it in data.get("list", []):
+            if it.get("quoteCoin") == "USDT" and it.get("status") == "Trading":
+                out.append(it["symbol"])
+        cursor = data.get("nextPageCursor")
+        if not cursor:
+            break
+    return out
+
+
+def _top100_rank():
+    """Топ-100 CoinGecko по капитализации: {тикер: место}."""
+    r = _get(CG, {
+        "vs_currency": "usd",
+        "order": "market_cap_desc",
+        "per_page": 100,
+        "page": 1,
+        "sparkline": "false",
+    }, timeout=25)
+    r.raise_for_status()
+    rows = r.json()
+    if not isinstance(rows, list):
+        raise RuntimeError("CoinGecko: unexpected response")
+    rank = {}
+    for row in rows:
+        sym = str(row.get("symbol", "")).upper()
+        if not sym or sym in STABLES:
+            continue
+        rank.setdefault(sym, int(row.get("market_cap_rank") or 9999))
+    return rank
+
+
+def build_universe(rank, instruments):
+    """BTC/ETH + альты из топ-100, у которых есть USDT-контракт Bybit."""
+    out = list(MAJORS)
+    ranked = []
+    for sym in instruments:
+        if not sym.endswith("USDT"):
+            continue
+        base = sym[:-4]
+        candidates = {base}
+        # Bybit иногда называет контракт 1000PEPEUSDT вместо PEPEUSDT.
+        for prefix in ("10000", "1000"):
+            if base.startswith(prefix) and len(base) > len(prefix):
+                candidates.add(base[len(prefix):])
+        if candidates & STABLES:
+            continue
+        ranks = [rank[c] for c in candidates if c in rank]
+        if ranks:
+            ranked.append((min(ranks), sym))
+    for _, sym in sorted(ranked):
+        if sym not in out:
+            out.append(sym)
+    return out
+
+
+def _parse_symbols(text):
+    syms = [x.strip().upper() for x in text.split(",") if x.strip()]
+    if not syms or any(not re.fullmatch(r"[A-Z0-9]+USDT", s) for s in syms):
+        raise ValueError("SYMBOLS must be comma-separated Bybit USDT symbols")
+    return list(dict.fromkeys(syms))
+
+
+def load_universe(db):
+    """Вернёт (список пар, удалось ли обновить топ-100)."""
+    explicit = os.getenv("SYMBOLS", "").strip()
+    if explicit:
+        return _parse_symbols(explicit), True
+
+    cached, cached_ts = None, 0
+    row = db.execute("select v from meta where k='universe'").fetchone()
+    if row:
+        try:
+            cached = json.loads(row[0])
+            ts = db.execute("select v from meta where k='universe_ts'").fetchone()
+            cached_ts = int(ts[0]) if ts else 0
+        except Exception:
+            cached = None
+
+    # Кэш на 6 часов: CoinGecko не нужно дёргать каждую минуту.
+    if cached and time.time() - cached_ts < 6 * 3600:
+        return cached, True
+
+    try:
+        rank = _top100_rank()
+        instruments = _bybit_symbols()
+        syms = build_universe(rank, instruments)
+        if len(syms) <= len(MAJORS):
+            raise RuntimeError("top-100 did not match Bybit instruments")
+        with db:
+            db.execute("insert or replace into meta values('universe',?)", (json.dumps(syms),))
+            db.execute("insert or replace into meta values('universe_ts',?)", (str(int(time.time())),))
+        print(f"UNIVERSE updated: {len(syms)} pairs (top-100 matched, majors included)", flush=True)
+        return syms, True
+    except Exception as e:
+        if cached:
+            print("UNIVERSE ERROR:", str(e)[:200], "- using cached list", flush=True)
+            return cached, False
+        print("UNIVERSE ERROR:", str(e)[:200], "- majors only until retry", flush=True)
+        return list(MAJORS), False
+
+
+def profile_for(sym, tf):
+    kind = "BTC/ETH" if sym in MAJORS else "Альткоины"
+    return PROFILES[f"{kind} {tf.upper()}"]
+
+
+def advance(st, side, hi, lo, close, atr, prof):
+    """Как v16: новый противоположный сигнал разворачивает, тот же — повтор."""
+    pos, tp, sl = st
+    if (pos == 1 and (hi >= tp or lo <= sl)) or (pos == -1 and (lo <= tp or hi >= sl)):
+        pos = 0
+    action = None
+    if side:
+        action = "Повтор (без ордера)" if pos == side else "Разворот" if pos else "Вход"
+        if pos != side:
+            pos = side
+            tp = close + side * prof["tp"] * atr
+            sl = close - side * prof["sl"] * atr
+    return [pos, tp, sl], action
+
+
+def fetch_candles(sym, tf, end, n):
+    """Последние n закрытых свечей. Возвращает {timestamp_ms: [o,h,l,c]}."""
+    rows = {}
+    interval = str(TF_MIN[tf])
+    while len(rows) < n:
+        lim = min(1000, n - len(rows))
+        r = _get(BYBIT + "/v5/market/kline", {
+            "category": "linear",
+            "symbol": sym,
+            "interval": interval,
+            "end": end,
+            "limit": lim,
+        })
+        r.raise_for_status()
+        j = r.json()
+        if j.get("retCode") != 0:
+            raise RuntimeError("Bybit kline: " + str(j.get("retMsg")))
+        batch = j.get("result", {}).get("list", [])
+        if not batch:
+            break
+        before = len(rows)
+        for row in batch:
+            rows[int(row[0])] = [float(row[1]), float(row[2]), float(row[3]), float(row[4])]
+        if len(batch) < lim or len(rows) == before:
+            break
+        end = min(rows) - 1
+    return rows
+
+
+def scan_one(db, store, sym, tf, last):
+    """Обновляет свечи и курсор одной пары/ТФ; ставит новые события в очередь."""
+    step = STEP_MS[tf]
+    key = f"{sym}:{tf}"
+    prof = profile_for(sym, tf)
+    rec = db.execute("select stamp,state from cursors where k=?", (key,)).fetchone()
+    old = rec[0] if rec else None
+    if old is not None and old >= last:
+        return
+
+    gap = 0 if old is None else max(0, (last - old) // step)
+    reset = old is not None and gap > 4000
+    if reset:
+        print(f"RESET {key}: gap {gap} bars - bootstrap without historical alerts", flush=True)
+        old = None
+        gap = 0
+
+    if key not in store or old is None or gap == 0:
+        n = warmup_bars(prof) + 30
+        rows = fetch_candles(sym, tf, last + step - 1, n)
+        store[key] = rows
+    else:
+        # На обычном шаге нужно всего несколько свечей; историю не перекачиваем.
+        rows = fetch_candles(sym, tf, last + step - 1, gap + 25)
+        store[key].update(rows)
+
+    keys = sorted(store[key])
+    if not keys or keys[-1] != last:
+        raise RuntimeError("last closed candle not received")
+    if len(keys) < max(prof["ema"], 400):
+        raise RuntimeError("not enough history")
+    if any(b - a != step for a, b in zip(keys, keys[1:])):
+        raise RuntimeError("gap in candles")
+    if old is not None and old not in store[key]:
+        # После перезапуска или обрезки истории: один раз качаем с запасом.
+        n = warmup_bars(prof) + gap + 30
+        store[key] = fetch_candles(sym, tf, last + step - 1, n)
+        keys = sorted(store[key])
+        if old not in store[key]:
+            raise RuntimeError("cursor bar not found in history")
+
+    df = pd.DataFrame([store[key][k] for k in keys], columns=["open", "high", "low", "close"],
+                      index=pd.to_datetime(keys, unit="ms", utc=True))
+    P = prepare(df, prof["donch"], prof["ema"])
+    L, S = signals(P, prof)
+
+    send_events = rec is not None and old is not None and not reset
+    start = keys.index(old) + 1 if send_events else 1
+    st = json.loads(rec[1]) if send_events else [0, 0, 0]
+    added = 0
+    with db:
+        for i in range(start, len(keys)):
+            side = 1 if L[i] and not L[i - 1] else -1 if S[i] and not S[i - 1] else 0
+            st, action = advance(st, side, P["h"][i], P["l"][i], P["c"][i], P["atr"][i], prof)
+            if send_events and action:
+                at = pd.to_datetime(keys[i] + step, unit="ms", utc=True).tz_convert("Asia/Shanghai")
+                weekday = "一二三四五六日"[at.weekday()]
+                direction = "LONG" if side == 1 else "SHORT"
+                if action == "Вход":
+                    head = ("🟢" if side == 1 else "🔴") + f" Вход: {direction}"
+                elif action == "Разворот":
+                    head = f"🔄 Разворот: {direction}"
+                else:
+                    head = f"🔁 Повтор (без ордера): {direction}"
+                msg = (
+                    f"📊 {sym} {tf}\n"
+                    f"{head}\n"
+                    f"💰 Текущая цена - {P['c'][i]:.8g}\n"
+                    f"🎯 TP - {st[1]:.8g}\n"
+                    f"🛑 SL - {st[2]:.8g}\n\n"
+                    f"🕒 {at.year}年{at.month}月{at.day}日 (CST) 星期{weekday}"
+                )
+                db.execute("insert or ignore into queue values(?,?)", (f"{key}:{keys[i]}", msg))
+                added += 1
+        db.execute("insert or replace into cursors values(?,?,?)",
+                   (key, last, json.dumps(st)))
+
+    # Не держим в памяти всю историю: только окно для индикаторов.
+    keep = warmup_bars(prof) + 200
+    if len(keys) > keep:
+        for k in keys[:-keep]:
+            store[key].pop(k, None)
+    return added
+
+
+def send(text):
+    try:
+        r = requests.post(
+            "https://api.telegram.org/bot" + os.environ["TG_TOKEN"] + "/sendMessage",
+            json={"chat_id": os.environ["TG_CHAT"], "text": text},
+            timeout=15,
+        )
+    except requests.RequestException:
+        raise RuntimeError("Telegram network error") from None
+    try:
+        ok = r.json().get("ok")
+    except Exception:
+        ok = False
+    if not r.ok or not ok:
+        raise RuntimeError("Telegram HTTP " + str(r.status_code))
+
+
+def drain(db):
+    rows = db.execute("select id,msg from queue order by rowid").fetchall()
+    for ident, msg in rows:
+        send(msg)
+        with db:
+            db.execute("delete from queue where id=?", (ident,))
+        time.sleep(1.1)
+
+
+def main():
+    for name in ("TG_TOKEN", "TG_CHAT"):
+        assert os.environ.get(name), name + " missing"
+
+    path = Path(os.getenv("DATA_DIR", "/data"))
+    path.mkdir(exist_ok=True, parents=True)
+    db = sqlite3.connect(path / "d55.sqlite")
+    db.executescript(
+        "create table if not exists cursors(k text primary key,stamp integer,state text);"
+        "create table if not exists queue(id text primary key,msg text);"
+        "create table if not exists meta(k text primary key,v text);"
+    )
+
+    universe, ok = load_universe(db)
+    print(f"START D55 v16 · Bybit · TFs={','.join(TFS)} · pairs={len(universe)}", flush=True)
+    print("PAIRS:", ",".join(universe[:20]) + (" ..." if len(universe) > 20 else ""), flush=True)
+
+    store = {}
+    last_done = {tf: None for tf in TFS}
+    announced = False
+    next_universe = time.time() + (6 * 3600 if ok else 600)
+
+    while True:
+        now = time.time()
+        if now >= next_universe:
+            universe, ok = load_universe(db)
+            print(f"UNIVERSE: {len(universe)} pairs", flush=True)
+            next_universe = time.time() + (6 * 3600 if ok else 600)
+
+        for tf in TFS:
+            step = STEP_MS[tf]
+            last = ((int(time.time() * 1000) - 15000) // step - 1) * step
+            if last_done[tf] is not None and last <= last_done[tf]:
+                continue
+
+            t0 = time.time()
+            good = err = sig = 0
+            for i, sym in enumerate(universe, 1):
+                try:
+                    sig += scan_one(db, store, sym, tf, last) or 0
+                    good += 1
+                except Exception as e:
+                    err += 1
+                    print(f"SCAN ERROR {sym}:{tf}: {type(e).__name__}: {str(e)[:180]}", flush=True)
+                if i % 20 == 0:
+                    print(f"  {tf} {i}/{len(universe)} ok={good} err={err} signals={sig} {time.time()-t0:.0f}c", flush=True)
+            last_done[tf] = last
+            print(f"DONE {tf}: ok={good} err={err} signals={sig} {time.time()-t0:.0f}c", flush=True)
+
+            try:
+                drain(db)
+            except Exception as e:
+                print("SEND ERROR:", type(e).__name__, str(e)[:200], "- will retry", flush=True)
+
+        try:
+            if not announced:
+                send(
+                    f"D55 v16: процесс запущен · Bybit · ТФ: {', '.join(TFS)} · пар: {len(universe)}. "
+                    "Статус свечей — в Railway Logs."
+                )
+                announced = True
+            drain(db)
+        except Exception as e:
+            print("SEND ERROR:", type(e).__name__, str(e)[:200], "- will retry", flush=True)
+
+        time.sleep(20)
+
+
+if __name__ == "__main__":
+    main()

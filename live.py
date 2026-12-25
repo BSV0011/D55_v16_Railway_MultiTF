@@ -1,6 +1,7 @@
 """OKX is a wake-up hint only. Bybit last trades are authoritative."""
 import json,threading,time,sqlite3,requests,websocket
 from collections import defaultdict
+import net
 import reports
 
 wake=threading.Event(); lock=threading.Lock(); targets={}; hot=set(); STEPS={'15m':900000,'30m':1800000,'1h':3600000,'4h':14400000}
@@ -68,7 +69,7 @@ def monitor(path):
     if now-due.get(s,-100)<(1 if s in priority else 10):continue
     due[s]=now
     try:
-     r=session.get(BASE,params={'category':'linear','symbol':s,'limit':1000},timeout=5);r.raise_for_status();j=r.json();assert j['retCode']==0;rows=[(int(a['time']),float(a['price'])) for a in j['result']['list'] if a['symbol']==s and not a.get('isBlockTrade',False)]
+     r=net.get(BASE,params={'category':'linear','symbol':s,'limit':1000},timeout=5,bybit=True);r.raise_for_status();j=r.json();assert j['retCode']==0;rows=[(int(a['time']),float(a['price'])) for a in j['result']['list'] if a['symbol']==s and not a.get('isBlockTrade',False)]
      for id,k,p,tp,sl,posted,opened,stamp,prev in groups[s]:
       # Ignore Telegram's entire publication second (timestamp resolution 1s).
       step=STEPS[k.split(':')[1]];cur=max(posted+999,opened,prev or 0,stamp+step-1);end=stamp+2*step-1

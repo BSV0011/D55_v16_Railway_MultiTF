@@ -1,4 +1,5 @@
 import live
+import net
 import reports
 import threading
 import os
@@ -13,6 +14,7 @@ import requests
 import pandas as pd
 
 from core import PROFILES, prepare, signals, warmup_bars
+from poc import estimate_poc
 
 # ---------------------------------------------------------------------------
 # Настройки из переменных Railway.
@@ -38,13 +40,8 @@ _last_request = 0.0
 
 
 def _get(url, params, timeout=20):
-    """Один HTTP-запрос с общим ограничением ~7.5 запросов в секунду."""
-    global _last_request
-    wait = 0.13 - (time.time() - _last_request)
-    if wait > 0:
-        time.sleep(wait)
-    _last_request = time.time()
-    return requests.get(url, params=params, timeout=timeout)
+    """HTTP-запрос через общий лимитер Bybit (~2 запроса/с + пауза при 429)."""
+    return net.get(url, params=params, timeout=timeout, bybit="api.bybit.com" in url)
 
 
 def _bybit_symbols():
@@ -204,7 +201,7 @@ def fetch_candles(sym, tf, end, n):
             break
         before = len(rows)
         for row in batch:
-            rows[int(row[0])] = [float(row[1]), float(row[2]), float(row[3]), float(row[4])]
+            rows[int(row[0])] = [float(row[1]), float(row[2]), float(row[3]), float(row[4]), float(row[5])]
         if len(batch) < lim or len(rows) == before:
             break
         end = min(rows) - 1
@@ -252,7 +249,7 @@ def scan_one(db, store, sym, tf, last):
         if old not in store[key]:
             raise RuntimeError("cursor bar not found in history")
 
-    df = pd.DataFrame([store[key][k] for k in keys], columns=["open", "high", "low", "close"],
+    df = pd.DataFrame([store[key][k] for k in keys], columns=["open", "high", "low", "close", "volume"],
                       index=pd.to_datetime(keys, unit="ms", utc=True))
     P = prepare(df, prof["donch"], prof["ema"])
     L, S = signals(P, prof)
@@ -268,7 +265,24 @@ def scan_one(db, store, sym, tf, last):
         for i in range(start, len(keys)):
             side = 1 if L[i] and not L[i - 1] else -1 if S[i] and not S[i - 1] else 0
             if send_events: reports.settle(db,key,P["o"][i],P["h"][i],P["l"][i],P["c"][i],side,keys[i]+step,keys[i])
-            st, action = advance(st, side, P["h"][i], P["l"][i], P["c"][i], P["atr"][i], prof)
+            # Always evaluate the original signal first. A blocked opposite
+            # signal closes the tracked position, but never opens a new one.
+            value = estimate_poc(df.iloc[i-119:i+1]) if side and i >= 119 else None
+            permitted = bool(side and value is not None and (P["c"][i] - value) * side > 0)
+            if side and value is None:
+                raise RuntimeError("POC unavailable; refusing to advance cursor")
+            previous = st[0]
+            if side and not permitted:
+                st, _ = advance(st, 0, P["h"][i], P["l"][i], P["c"][i], P["atr"][i], prof)
+                if st[0] == -side:
+                    st = [0, 0, 0]
+                    if send_events:
+                        msg = f"📊 {sym} {tf}\n🔄 Противоположный сигнал: позиция закрыта; новый вход отклонён POC."
+                        db.execute("insert or ignore into queue values(?,?)", (f"{key}:{keys[i]}:poc-close", msg))
+                action = None
+                print(f"POC BLOCK {key}: side={side} poc={value:.8g}", flush=True)
+            else:
+                st, action = advance(st, side, P["h"][i], P["l"][i], P["c"][i], P["atr"][i], prof)
             if send_events and action and sym in CURRENT:
                 direction = "LONG" if side == 1 else "SHORT"
                 if action == "Вход":
@@ -338,7 +352,7 @@ def main():
     threading.Thread(target=reports.admin,args=(path/'d55.sqlite',),daemon=True).start()
     live.start(path/'d55.sqlite')
     universe, ok = load_universe(db)
-    print(f"START D55 v16 · Bybit · TFs={','.join(TFS)} · pairs={len(universe)}", flush=True)
+    print(f"START D55 POC CANDIDATE · POC 120/40 ALL TF · Bybit · TFs={','.join(TFS)} · pairs={len(universe)}", flush=True)
     print("PAIRS:", ",".join(universe[:20]) + (" ..." if len(universe) > 20 else ""), flush=True)
 
     store = {}
@@ -372,7 +386,10 @@ def main():
                     print(f"SCAN ERROR {sym}:{tf}: {type(e).__name__}: {str(e)[:180]}", flush=True)
                 if i % 20 == 0:
                     print(f"  {tf} {i}/{len(universe)} ok={good} err={err} signals={sig} {time.time()-t0:.0f}c", flush=True)
-            last_done[tf] = last
+            if err == 0:
+                last_done[tf] = last
+            else:
+                print(f"RETRY {tf}: failed pairs will be scanned again on next pass", flush=True)
             print(f"DONE {tf}: ok={good} err={err} signals={sig} {time.time()-t0:.0f}c", flush=True)
 
             try:

@@ -1,3 +1,6 @@
+import live
+import reports
+import threading
 import os
 import time
 import json
@@ -259,12 +262,14 @@ def scan_one(db, store, sym, tf, last):
     st = json.loads(rec[1]) if send_events else [0, 0, 0]
     added = 0
     with db:
+        db.execute('begin immediate')
+        if reset:
+            for (ident,) in db.execute('select id from trades where k=? and closed is null',(key,)).fetchall(): reports.close(db,ident,last+step,'GAP',None)
         for i in range(start, len(keys)):
             side = 1 if L[i] and not L[i - 1] else -1 if S[i] and not S[i - 1] else 0
+            if send_events: reports.settle(db,key,P["o"][i],P["h"][i],P["l"][i],P["c"][i],side,keys[i]+step,keys[i])
             st, action = advance(st, side, P["h"][i], P["l"][i], P["c"][i], P["atr"][i], prof)
-            if send_events and action:
-                at = pd.to_datetime(keys[i] + step, unit="ms", utc=True).tz_convert("Asia/Shanghai")
-                weekday = "一二三四五六日"[at.weekday()]
+            if send_events and action and sym in CURRENT:
                 direction = "LONG" if side == 1 else "SHORT"
                 if action == "Вход":
                     head = ("🟢" if side == 1 else "🔴") + f" Вход: {direction}"
@@ -277,10 +282,10 @@ def scan_one(db, store, sym, tf, last):
                     f"{head}\n"
                     f"💰 Текущая цена - {P['c'][i]:.8g}\n"
                     f"🎯 TP - {st[1]:.8g}\n"
-                    f"🛑 SL - {st[2]:.8g}\n\n"
-                    f"🕒 {at.year}年{at.month}月{at.day}日 (CST) 星期{weekday}"
+                    f"🛑 SL - {st[2]:.8g}"
                 )
                 db.execute("insert or ignore into queue values(?,?)", (f"{key}:{keys[i]}", msg))
+                if action in ("Вход","Разворот"): reports.open_trade(db,f"{key}:{keys[i]}",key,side,P["c"][i],st[1],st[2],keys[i]+step,msg)
                 added += 1
         db.execute("insert or replace into cursors values(?,?,?)",
                    (key, last, json.dumps(st)))
@@ -310,14 +315,9 @@ def send(text):
         raise RuntimeError("Telegram HTTP " + str(r.status_code))
 
 
-def drain(db):
-    rows = db.execute("select id,msg from queue order by rowid").fetchall()
-    for ident, msg in rows:
-        send(msg)
-        with db:
-            db.execute("delete from queue where id=?", (ident,))
-        time.sleep(1.1)
+def drain(db): pass  # dedicated Telegram delivery thread
 
+CURRENT=set()
 
 def main():
     for name in ("TG_TOKEN", "TG_CHAT"):
@@ -332,6 +332,11 @@ def main():
         "create table if not exists meta(k text primary key,v text);"
     )
 
+    db.execute('pragma journal_mode=WAL');db.execute('pragma busy_timeout=30000')
+    reports.init(db)
+    if not os.getenv('ADMIN_ID','').isdigit() or int(os.environ['ADMIN_ID'])<=0: raise ValueError('ADMIN_ID must be your positive personal Telegram user ID')
+    threading.Thread(target=reports.admin,args=(path/'d55.sqlite',),daemon=True).start()
+    live.start(path/'d55.sqlite')
     universe, ok = load_universe(db)
     print(f"START D55 v16 · Bybit · TFs={','.join(TFS)} · pairs={len(universe)}", flush=True)
     print("PAIRS:", ",".join(universe[:20]) + (" ..." if len(universe) > 20 else ""), flush=True)
@@ -348,6 +353,7 @@ def main():
             print(f"UNIVERSE: {len(universe)} pairs", flush=True)
             next_universe = time.time() + (6 * 3600 if ok else 600)
 
+        CURRENT.clear();CURRENT.update(universe)
         for tf in TFS:
             step = STEP_MS[tf]
             last = ((int(time.time() * 1000) - 15000) // step - 1) * step
@@ -356,7 +362,8 @@ def main():
 
             t0 = time.time()
             good = err = sig = 0
-            for i, sym in enumerate(universe, 1):
+            active=[k.rsplit(":",1)[0] for (k,) in db.execute("select k from trades where closed is null") if k.endswith(":"+tf)]
+            for i, sym in enumerate(dict.fromkeys([*universe,*active]), 1):
                 try:
                     sig += scan_one(db, store, sym, tf, last) or 0
                     good += 1

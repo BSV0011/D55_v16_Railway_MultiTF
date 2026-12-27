@@ -1,3 +1,7 @@
+# QUAD 30m v1.4 — запуск без quad.py и без обязательного обновления reports.py
+
+Причина ModuleNotFoundError: в Railway контейнере не было quad.py. Теперь код QUAD перенесён внутрь worker.py. Для обновления достаточно заменить один worker.py; старые Dockerfile и reports.py подходят. Учтён старый reports.settle без аргумента allow_reverse: расчёт исхода QUAD теперь встроен в worker.py. Если используете наш Dockerfile, он снова копирует только базовые файлы.
+
 # QUAD 30m v1.1 — изменения
 
 1. Добавлен `quad.py`: Bollinger(20,2)+RSI(14), POC 120/40, тело свечи, контр-дневной режим, ATR-квантиль Q75.

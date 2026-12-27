@@ -1,4 +1,4 @@
-# QUAD 30m v1.1 — Railway worker
+# QUAD 30m v1.4 — Railway worker
 
 Один процесс на Railway проверяет закрытые 30-минутные свечи Bybit USDT-контрактов и отправляет сигналы QUAD в Telegram. По умолчанию включён только 30m; старые D55-профили 15m/1h/4h в QUAD-режиме отключены.
 
@@ -38,13 +38,13 @@ Volume `/data` обязателен для сохранения курсоров
 2. Railway → Deploy from GitHub repo, одна реплика.
 3. Добавьте Volume `/data`.
 4. Задайте Variables из таблицы.
-5. После деплоя проверьте в Logs строку `START QUAD 30m v1.1 ...`.
+5. После деплоя проверьте в Logs строку `START QUAD 30m v1.4 ...`.
 6. Первый проход скачивает историю и не рассылает старые сигналы; далее бот проверяет новые закрытые 30m-свечи.
 
 ## Файлы
 
 - `worker.py` — сканер, Universe, Telegram-очередь.
-- `quad.py` — индикаторы и сигналы QUAD 30m.
+- `worker.py` содержит встроенный QUAD 30m (отдельный `quad.py` не требуется).
 - `core.py` — legacy D55.
 - `reports.py` — сделки, TP/SL/REV, отчёты.
 - `live.py` — live-мониторинг Bybit/OKX.

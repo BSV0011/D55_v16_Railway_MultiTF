@@ -15,16 +15,23 @@ import pandas as pd
 
 from core import PROFILES, prepare, signals, warmup_bars
 from poc import estimate_poc
+from quad import quad_signals, quad_profile
 
 # ---------------------------------------------------------------------------
 # Настройки из переменных Railway.
 # TFS — список таймфреймов через запятую: 15m,30m,1h,4h.
 # Если старая переменная TF задана одна, поддерживаем её как fallback.
 # ---------------------------------------------------------------------------
-_raw_tfs = os.getenv("TFS") or os.getenv("TF") or "15m,30m,1h,4h"
+STRATEGY = (os.getenv("STRATEGY") or "quad").strip().lower()
+assert STRATEGY in ("quad", "d55"), "STRATEGY must be quad or d55"
+_default_tfs = "30m" if STRATEGY == "quad" else "15m,30m,1h,4h"
+_raw_tfs = os.getenv("TFS") or os.getenv("TF") or _default_tfs
 TFS = list(dict.fromkeys(x.strip().lower() for x in _raw_tfs.split(",") if x.strip()))
 TF_MIN = {"15m": 15, "30m": 30, "1h": 60, "4h": 240}
 assert TFS and all(t in TF_MIN for t in TFS), "TFS must be from: 15m,30m,1h,4h"
+if STRATEGY == "quad" and any(t != "30m" for t in TFS):
+    print("WARNING: QUAD v1.1 uses only 30m; ignoring other TFS", flush=True)
+    TFS = ["30m"]
 STEP_MS = {t: TF_MIN[t] * 60_000 for t in TF_MIN}
 
 BYBIT = "https://api.bybit.com"
@@ -208,7 +215,174 @@ def fetch_candles(sym, tf, end, n):
     return rows
 
 
+def fetch_daily(sym, end, n=160):
+    """Last n daily Bybit candles; current partial day is harmless for previous-day lookup."""
+    rows = {}
+    while len(rows) < n:
+        lim = min(1000, n - len(rows))
+        r = _get(BYBIT + "/v5/market/kline", {
+            "category": "linear", "symbol": sym, "interval": "D",
+            "end": end, "limit": lim,
+        })
+        r.raise_for_status()
+        j = r.json()
+        if j.get("retCode") != 0:
+            raise RuntimeError("Bybit daily kline: " + str(j.get("retMsg")))
+        batch = j.get("result", {}).get("list", [])
+        if not batch:
+            break
+        before = len(rows)
+        for row in batch:
+            rows[int(row[0])] = [float(row[1]), float(row[2]), float(row[3]), float(row[4]), float(row[5])]
+        if len(batch) < lim or len(rows) == before:
+            break
+        end = min(rows) - 1
+    return rows
+
+
+DAILY_CACHE = {}
+
+
+def daily_frame(sym, end):
+    """Cache daily candles for a UTC day to avoid one extra request per 30m pass."""
+    day_key = int(end // 86_400_000)
+    item = DAILY_CACHE.get(sym)
+    if item and item[0] == day_key and time.time() - item[1] < 21600:
+        rows = item[2]
+    else:
+        rows = fetch_daily(sym, end, 160)
+        DAILY_CACHE[sym] = (day_key, time.time(), rows)
+    if not rows:
+        raise RuntimeError("daily history empty")
+    keys = sorted(rows)
+    return pd.DataFrame(
+        [rows[k] for k in keys],
+        columns=["open", "high", "low", "close", "volume"],
+        index=pd.to_datetime(keys, unit="ms", utc=True),
+    )
+
+
+def advance_quad(st, side, hi, lo, close, atr, prof):
+    """QUAD exits only by TP/SL; an opposite signal never reverses a position."""
+    pos, tp, sl = st
+    if (pos == 1 and (hi >= tp or lo <= sl)) or (pos == -1 and (lo <= tp or hi >= sl)):
+        pos = 0
+        tp = 0.0
+        sl = 0.0
+    action = None
+    if side:
+        if pos == 0:
+            pos = side
+            tp = close + side * prof["tp"] * atr
+            sl = close - side * prof["sl"] * atr
+            action = "Вход"
+        elif pos == side:
+            action = "Повтор (без ордера)"
+        # opposite side while a position is open: ignore, never reverse
+    return [pos, tp, sl], action
+
+
+def _scan_one_quad(db, store, sym, tf, last):
+    """QUAD 30m scanner: independent key suffix :Q keeps legacy D55 state untouched."""
+    step = STEP_MS[tf]
+    key = f"{sym}:{tf}:Q"
+    prof = quad_profile(sym, MAJORS)
+    rec = db.execute("select stamp,state from cursors where k=?", (key,)).fetchone()
+    old = rec[0] if rec else None
+    if old is not None and old >= last:
+        return 0
+    gap = 0 if old is None else max(0, (last - old) // step)
+    reset = old is not None and gap > 4000
+    if reset:
+        print(f"RESET {key}: gap {gap} bars - bootstrap without historical alerts", flush=True)
+        old = None
+        gap = 0
+
+    warm = int(prof["warmup"])
+    if key not in store or old is None or gap == 0:
+        store[key] = fetch_candles(sym, tf, last + step - 1, warm + 30)
+    else:
+        store[key].update(fetch_candles(sym, tf, last + step - 1, gap + 25))
+
+    keys = sorted(store[key])
+    if not keys or keys[-1] != last:
+        raise RuntimeError("last closed candle not received")
+    if len(keys) < max(warm, 400):
+        raise RuntimeError("not enough history")
+    if any(b - a != step for a, b in zip(keys, keys[1:])):
+        raise RuntimeError("gap in candles")
+    if old is not None and old not in store[key]:
+        store[key] = fetch_candles(sym, tf, last + step - 1, warm + gap + 30)
+        keys = sorted(store[key])
+        if old not in store[key]:
+            raise RuntimeError("cursor bar not found in history")
+
+    df = pd.DataFrame(
+        [store[key][k] for k in keys],
+        columns=["open", "high", "low", "close", "volume"],
+        index=pd.to_datetime(keys, unit="ms", utc=True),
+    )
+    daily = daily_frame(sym, last + step - 1)
+    q = quad_signals(df, daily, q=0.75, warmup=warm)
+    ev, allowed, atr = q["ev"], q["allowed"], q["atr"]
+    o = df["open"].to_numpy(dtype=float)
+    h = df["high"].to_numpy(dtype=float)
+    l = df["low"].to_numpy(dtype=float)
+    c = df["close"].to_numpy(dtype=float)
+
+    send_events = rec is not None and old is not None and not reset
+    start = keys.index(old) + 1 if send_events else 1
+    st = json.loads(rec[1]) if send_events else [0, 0, 0]
+    added = 0
+    with db:
+        db.execute("begin immediate")
+        if reset:
+            for (ident,) in db.execute("select id from trades where k=? and closed is null", (key,)).fetchall():
+                reports.close(db, ident, last + step, "GAP", None)
+        for i in range(start, len(keys)):
+            side = int(ev[i])
+            if send_events:
+                reports.settle(db, key, o[i], h[i], l[i], c[i], side, keys[i] + step, keys[i], allow_reverse=False)
+            action = None
+            if side and not allowed[i]:
+                st, _ = advance_quad(st, 0, h[i], l[i], c[i], atr[i], prof)
+                if send_events:
+                    print(f"QUAD BLOCK {key}: side={side} regime={q['regime'][i]} vol={q['vol'][i]:.8g} edge={q['edge'][i]:.8g}", flush=True)
+            else:
+                st, action = advance_quad(st, side, h[i], l[i], c[i], atr[i], prof)
+            if send_events and action and sym in CURRENT:
+                direction = "LONG" if side == 1 else "SHORT"
+                if action == "Вход":
+                    head = ("🟢" if side == 1 else "🔴") + f" Вход: {direction}"
+                else:
+                    head = f"🔁 Повтор (без ордера): {direction}"
+                msg = (
+                    f"📊 {sym} {tf} · QUAD\n"
+                    f"{head}\n"
+                    f"💵 Текущая цена - {c[i]:.8g}\n"
+                    f"🎯 TP - {st[1]:.8g}\n"
+                    f"🛑 SL - {st[2]:.8g}"
+                )
+                db.execute("insert or ignore into queue values(?,?)", (f"{key}:{keys[i]}", msg))
+                if action == "Вход":
+                    reports.open_trade(db, f"{key}:{keys[i]}", key, side, c[i], st[1], st[2], keys[i] + step, msg)
+                added += 1
+        db.execute("insert or replace into cursors values(?,?,?)", (key, last, json.dumps(st)))
+
+    keep = warm + 200
+    if len(keys) > keep:
+        for k in keys[:-keep]:
+            store[key].pop(k, None)
+    return added
+
+
 def scan_one(db, store, sym, tf, last):
+    if STRATEGY == "quad" and tf == "30m":
+        return _scan_one_quad(db, store, sym, tf, last)
+    return _scan_one_d55(db, store, sym, tf, last)
+
+
+def _scan_one_d55(db, store, sym, tf, last):
     """Обновляет свечи и курсор одной пары/ТФ; ставит новые события в очередь."""
     step = STEP_MS[tf]
     key = f"{sym}:{tf}"
@@ -352,7 +526,7 @@ def main():
     threading.Thread(target=reports.admin,args=(path/'d55.sqlite',),daemon=True).start()
     live.start(path/'d55.sqlite')
     universe, ok = load_universe(db)
-    print(f"START D55 POC CANDIDATE · POC 120/40 ALL TF · Bybit · TFs={','.join(TFS)} · pairs={len(universe)}", flush=True)
+    print(f"START {'QUAD 30m v1.1' if STRATEGY == 'quad' else 'D55 legacy'} · strategy={STRATEGY} · Bybit · TFs={','.join(TFS)} · pairs={len(universe)}", flush=True)
     print("PAIRS:", ",".join(universe[:20]) + (" ..." if len(universe) > 20 else ""), flush=True)
 
     store = {}
@@ -376,7 +550,7 @@ def main():
 
             t0 = time.time()
             good = err = sig = 0
-            active=[k.rsplit(":",1)[0] for (k,) in db.execute("select k from trades where closed is null") if k.endswith(":"+tf)]
+            active=[k.split(":")[0] for (k,) in db.execute("select k from trades where closed is null") if k.split(":")[1] == tf]
             for i, sym in enumerate(dict.fromkeys([*universe,*active]), 1):
                 try:
                     sig += scan_one(db, store, sym, tf, last) or 0
@@ -400,7 +574,7 @@ def main():
         try:
             if not announced:
                 send(
-                    f"D55 v16: процесс запущен · Bybit · ТФ: {', '.join(TFS)} · пар: {len(universe)}. "
+                    f"{'QUAD 30m v1.1' if STRATEGY == 'quad' else 'D55 legacy'}: процесс запущен · Bybit · ТФ: {', '.join(TFS)} · пар: {len(universe)}. "
                     "Статус свечей — в Railway Logs."
                 )
                 announced = True

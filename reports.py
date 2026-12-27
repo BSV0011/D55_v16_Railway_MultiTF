@@ -6,7 +6,7 @@ def init(db):
 def open_trade(db,id,k,side,e,tp,sl,ts,msg):
  db.execute('insert into trades(id,k,side,entry,tp,sl,opened,body,chat) values(?,?,?,?,?,?,?,?,?)',(id,k,side,e,tp,sl,ts,msg,os.environ['TG_CHAT']))
 
-def settle(db,k,o,h,l,c,side,ts,barstart):
+def settle(db,k,o,h,l,c,side,ts,barstart,allow_reverse=True):
  t=db.execute('select id,side,tp,sl,posted from trades where k=? and closed is null',(k,)).fetchone()
  if not t:return
  id,p,tp,sl,posted=t; take=h>=tp if p==1 else l<=tp; stop=l<=sl if p==1 else h>=sl
@@ -16,7 +16,7 @@ def settle(db,k,o,h,l,c,side,ts,barstart):
  elif take and stop:why,price='BOTH',None
  elif take:why,price='TP',tp
  elif stop:why,price='SL',sl
- elif side==-p:why,price='REV',c
+ elif allow_reverse and side==-p:why,price='REV',c
  else:return
  close(db,id,ts,why,price)
 
